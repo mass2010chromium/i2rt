@@ -14,7 +14,12 @@ from typing import Any, Dict, List, Optional
 import mujoco
 import numpy as np
 
+from i2rt.robots.pose_qp import PoseQP, has_arm, require_arm
 from i2rt.robots.robot import Robot
+from i2rt.utils.mujoco_utils import MuJoCoKDL
+
+# The control loop's period, as MotorChainRobot's (command_tcp_pose is tracked one QP step per tick).
+_CONTROL_DT = 0.004
 
 # Simulated motor temperatures (°C) — typical idle values for real hardware.
 _SIM_TEMP_MOS = 35.0
@@ -78,6 +83,17 @@ class SimRobot(Robot):
         mj_qpos = self._cmd_to_mj_qpos(self._qpos)
         self._data.qpos[:n] = mj_qpos[:n]
         mujoco.mj_forward(self._model, self._data)
+
+        # End-effector pose control (command_tcp_pose): the real arm's QP, run kinematically on its own
+        # thread at the real control loop's rate; each tick the arm joints move by the QP's dq.
+        self._kdl = MuJoCoKDL(xml_path)
+        arm_limits = joint_limits if joint_limits is not None else self._model.jnt_range
+        self._pose_qp = (PoseQP(np.asarray(arm_limits)[:6], bias_config=np.zeros(6))
+                         if has_arm(n_dofs, gripper_index) else None)
+        self._tcp_command: Optional[tuple] = None
+        self._command_lock = threading.Lock()     # a command and a control tick never interleave
+        self._tcp_stop = threading.Event()
+        self._tcp_thread: Optional[threading.Thread] = None
 
         # Scratch MjData for inverse dynamics (reused every call).
         self._inv_data = mujoco.MjData(self._model)
@@ -149,6 +165,11 @@ class SimRobot(Robot):
             return {"pos": self._qpos.copy(), "vel": self._qvel.copy()}
 
     def command_joint_pos(self, joint_pos: np.ndarray) -> None:
+        with self._command_lock:
+            self._tcp_command = None            # a joint command replaces a pose target, as on the real robot
+            self._set_joint_pos(joint_pos)
+
+    def _set_joint_pos(self, joint_pos: np.ndarray) -> None:
         pos = np.array(joint_pos, dtype=float)
         if self._joint_limits is not None:
             arm_end = self._gripper_index if self._gripper_index is not None else len(pos)
@@ -170,6 +191,72 @@ class SimRobot(Robot):
             self._data.qpos[:n] = mj_qpos[:n]
             mujoco.mj_forward(self._model, self._data)
             self._update_joint_state()
+
+    @property
+    def kdl(self) -> MuJoCoKDL:
+        """The arm's kinematics (forward kinematics, Jacobians), as ``MotorChainRobot.kdl``."""
+        return self._kdl
+
+    def get_tcp_pose(self, site: Optional[str] = None, q: Optional[np.ndarray] = None) -> np.ndarray:
+        """The pose (4x4, world frame) of ``site`` (default ``grasp_site``; ``tcp_site`` is the other one).
+
+        Args:
+            site: the site to report.
+            q: joint positions to compute it at (the arm's six, or more: the gripper's does not move the
+                sites); default: the robot's current ones.
+
+        As MotorChainRobot.get_tcp_pose. Raises RuntimeError on a robot without an arm (a gripper on its own).
+        """
+        require_arm(type(self).__name__, self._n_dofs, self._gripper_index)
+        if q is None:
+            with self._lock:
+                q = self._qpos.copy()
+        q = np.asarray(q, dtype=float)
+        return self._kdl.fk(q[: self._gripper_index] if self._gripper_index is not None else q, site)
+
+    def command_tcp_pose(self, target_pose: np.ndarray, gripper: float, site: str = "grasp_site") -> None:
+        """Track a pose (4x4) of ``site`` with the arm, and move the gripper to ``gripper`` (normalized, 0-1),
+        as MotorChainRobot.command_tcp_pose: one step of the same QP every control tick. Kinematic: each
+        tick the arm joints reach q + dq (the real arm's position control only approaches it)."""
+        require_arm(type(self).__name__, self._n_dofs, self._gripper_index)
+        with self._command_lock:
+            self._tcp_command = (np.array(target_pose, dtype=float), float(gripper), site)
+        if self._tcp_thread is None:
+            self._tcp_thread = threading.Thread(target=self._tcp_loop, name="sim-tcp-control", daemon=True)
+            self._tcp_thread.start()
+
+    def _tcp_loop(self) -> None:
+        next_tick = time.monotonic()
+        while not self._tcp_stop.is_set():
+            next_tick += _CONTROL_DT
+            with self._command_lock:
+                command = self._tcp_command
+                if command is not None:
+                    self.tcp_step(*command)
+            delay = next_tick - time.monotonic()
+            if delay > 0:
+                self._tcp_stop.wait(delay)
+            else:
+                next_tick = time.monotonic()      # behind (a slow solve): don't try to catch up
+
+    def tcp_step(self, target_pose: np.ndarray, gripper: float, site: str = "grasp_site") -> Optional[np.ndarray]:
+        """One control tick toward a pose target (what the loop runs; public for stepping in tests).
+        Returns the arm's dq, or None if the QP had no solution (the arm then holds; the real arm goes
+        limp under gravity compensation instead)."""
+        with self._lock:
+            q = self._qpos.copy()
+        dq = self._pose_qp.step(self._kdl, q[:6], target_pose, site)
+        new = q.copy()
+        if dq is not None:
+            new[:6] = q[:6] + dq
+        if self._gripper_index is not None:
+            new[self._gripper_index] = gripper
+        self._set_joint_pos(new)
+        with self._lock:
+            self._qvel = np.zeros(self._n_dofs)
+            if dq is not None:
+                self._qvel[:6] = dq / _CONTROL_DT
+        return dq
 
     def command_target_vel(self, joint_vel: np.ndarray) -> None:
         with self._lock:
@@ -215,4 +302,7 @@ class SimRobot(Robot):
         }
 
     def close(self) -> None:
-        pass
+        self._tcp_stop.set()
+        if self._tcp_thread is not None:
+            self._tcp_thread.join(timeout=1.0)
+            self._tcp_thread = None

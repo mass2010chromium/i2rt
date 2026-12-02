@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
-import cvxpy as cp
 import mujoco
 
 from i2rt.motor_drivers.dm_driver import (
@@ -16,6 +15,7 @@ from i2rt.motor_drivers.dm_driver import (
     MotorInfo,
     PassiveEncoderInfo,
 )
+from i2rt.robots.pose_qp import PoseQP, get_6d_error, has_arm, require_arm  # noqa: F401 -- get_6d_error re-exported
 from i2rt.robots.robot import Robot
 from i2rt.robots.utils import ArmType, GripperForceLimiter, GripperType, JointMapper, detect_gripper_limits
 from i2rt.utils.mujoco_utils import MuJoCoKDL
@@ -67,28 +67,6 @@ class EECommands:
     target_pose: np.ndarray
     site: str = "grasp_site"
 
-
-def get_6d_error(target_4x4, current_4x4):
-    """
-    Computes target - current, as a 6d difference vector (rot, pos).
-    Assumes both matrices are in a shared (world) frame.
-    Returns the result in the world frame. (involves rotating by current,
-        since the difference computed is in the "current" frame.)
-    """
-    # Translation error
-    pos_err = target_4x4[:3, 3] - current_4x4[:3, 3]
-
-    # Rotation error
-    q_curr = np.zeros(4)
-    q_targ = np.zeros(4)
-    mujoco.mju_mat2Quat(q_curr, current_4x4[:3, :3].flatten())
-    mujoco.mju_mat2Quat(q_targ, target_4x4[:3, :3].flatten())
-
-    rot_err = np.zeros(3)
-    # Computes the 3D rotation vector that maps q_curr to q_targ
-    mujoco.mju_subQuat(rot_err, q_targ, q_curr)
-
-    return np.concatenate([current_4x4[:3, :3] @ rot_err, pos_err])
 
 def flatten_pose(pose_mat):
     """
@@ -246,32 +224,10 @@ class MotorChainRobot(Robot):
             self.command_joint_pos(self._joint_state.pos)
 
 
-        ####################################################
-        # Convex optimization IK setup
-        self._W_x = np.diag([1, 1, 1, 1, 1, 1])
-        # Joint velocity
-        self._W_v = np.diag([1, 1, 1, 1, 1, 1]) * 0.02
-        # Joint position bias
-        self._W_b = np.diag([10, 1, 1, 1, 1, 1]) * 0.0005
-
-        self._J = cp.Parameter((6, 6))
-        self._dq = cp.Variable(6)
-        self._dx = cp.Parameter(6)
-        self._q = cp.Parameter(6)
-        self._q_bias = cp.Parameter(6)
-        self._bias_config = np.zeros(6)
-
-        target_objective = cp.quad_form(self._dx - self._J @ self._dq, self._W_x)
-        velocity_objective = cp.quad_form(self._dq, self._W_v)
-        bias_objective = cp.quad_form(self._q - self._q_bias + self._dq, self._W_b)
-        self._objective = cp.Minimize(target_objective + velocity_objective + bias_objective)
-
-        joint_limits = [self._joint_limits[:, 0] <= self._q + self._dq,
-                        self._joint_limits[:, 1] >= self._q + self._dq]
-
-        self._cvx_problem = cp.Problem(self._objective, joint_limits)
-        # END Convex Optimization IK setup
-        ####################################################
+        # The end-effector pose controller (command_tcp_pose), one QP per control tick: i2rt/robots/pose_qp.py
+        # Only an arm has one (a gripper on its own has no pose in the world, and too few joint limits for the QP).
+        self._pose_qp = (PoseQP(self._joint_limits[:6], bias_config=np.zeros(6))
+                         if self._joint_limits is not None and has_arm(len(self.motor_chain), self._gripper_index) else None)
 
         if logfile is not None:
             self.logfile = open(logfile, 'w')
@@ -402,19 +358,9 @@ class MotorChainRobot(Robot):
         q = joint_state.pos[:6]
         ee_command = isinstance(_commands, EECommands)
         if ee_command:
-            cur_pose = self.kdl.fk(q, _commands.site)
-            dx = get_6d_error(_commands.target_pose, cur_pose)
-            #print(_commands.target_pose)
-            #print(cur_pose)
-            #print("target:",dx)
             # NOTE: this is specialized to the YAM arm
-            jac = self.kdl.compute_jacobian(q, _commands.site)
-            self._J.value = jac
-            self._dx.value = dx
-            self._q.value = q
-            self._q_bias.value = self._bias_config
-            self._cvx_problem.solve(solver="SCS")
-            if self._dq.value is None:
+            dq = self._pose_qp.step(self.kdl, q, _commands.target_pose, _commands.site)
+            if dq is None:
                 print("motion::WARNING: Could not solve QP")
                 joint_commands = JointCommands.init_all_zero(len(self.motor_chain))
             else:
@@ -422,17 +368,14 @@ class MotorChainRobot(Robot):
                 gripper_fake_cmd[6] = _commands.gripper
                 joint_commands = JointCommands.init_all_zero(len(self.motor_chain))
                 joint_commands.pos = self.remapper.to_robot_joint_pos_space(gripper_fake_cmd)
-                joint_commands.pos[:6] = q + self._dq.value
-                joint_commands.vel[:6] = self._dq.value * 0.004
+                joint_commands.pos[:6] = q + dq
+                joint_commands.vel[:6] = dq * 0.004
                 joint_commands.kp = self._kp
                 joint_commands.kd = self._kd
                 #print('\n'.join('\t' + str(x.tolist()) for x in jac))
-                #print("dq:", self._dq.value)
-                #print(jac @ self._dq.value)
                 #print(_commands.target_pose)
                 #joint_commands = JointCommands.init_all_zero(len(self.motor_chain))
         else:
-            cur_pose = self.kdl.fk(q)
             joint_commands = _commands
 
         g = self._compute_gravity_compensation(joint_state)
@@ -485,7 +428,7 @@ class MotorChainRobot(Robot):
                 "joint.pos": joint_state.pos.tolist(),
                 "joint.target": joint_target,
                 # Add one entry, for the gripper
-                "ee.pos": flatten_pose(cur_pose).tolist() + [float(joint_state.pos[-1])]
+                "ee.pos": flatten_pose(self.get_tcp_pose(q=q)).tolist() + [float(joint_state.pos[-1])]
             }
             if ee_command:
                 # Add one entry, for the gripper
@@ -592,16 +535,21 @@ class MotorChainRobot(Robot):
         with self._state_lock:
             return self._joint_state.pos
 
-    def get_tcp_pose(self, site: str = None) -> np.ndarray:
-        """Get pose of the end effector.
+    def get_tcp_pose(self, site: str = None, q: Optional[np.ndarray] = None) -> np.ndarray:
+        """The pose (4x4, world frame) of ``site`` (default ``grasp_site``; ``tcp_site`` is the other one).
 
-        Site by default is `grasp_site`, can optionally be `tcp_site`
+        Args:
+            site: the site to report.
+            q: joint positions to compute it at (the arm's six, or more: the gripper's does not move the
+                sites); default: the robot's current ones.
 
-        Returns:
-            Pose as a 4x4 matrix
+        Raises RuntimeError on a robot without an arm (a gripper on its own).
         """
-        with self._state_lock:
-            return self.kdl.fk(self._joint_state.pos, site_name=site)
+        require_arm(type(self).__name__, len(self.motor_chain), self._gripper_index)
+        if q is None:
+            with self._state_lock:
+                q = self._joint_state.pos
+        return self.kdl.fk(np.asarray(q, dtype=float), site_name=site)
 
     def _clip_robot_joint_pos_command(self, pos: np.ndarray) -> np.ndarray:
         """Clip the robot joint pos command to the joint limits. Do not clip the gripper pos.
@@ -660,6 +608,9 @@ class MotorChainRobot(Robot):
             gripper:        gripper position (normalized, 0-1)
             site:           EE site name in the yaml
         """
+        require_arm(type(self).__name__, len(self.motor_chain), self._gripper_index)
+        if self._pose_qp is None:
+            raise RuntimeError("command_tcp_pose needs the robot's joint limits (an xml_path or joint_limits)")
         with self._command_lock:
             self._commands = EECommands(gripper, target_pose, site)
         

@@ -57,13 +57,9 @@ class ClientRobot(Robot):
         """
         return self._client.get_joint_pos().result()
 
-    def get_tcp_pose(self, site: str = None) -> np.ndarray:
-        """Get the current end effector pose of the follower.
-
-        Returns:
-            T: The current pose as a 4x4 matrix.
-        """
-        return self._client.get_tcp_pose(site).result()
+    def get_tcp_pose(self, site: str = None, q: Optional[np.ndarray] = None) -> np.ndarray:
+        """The follower's end effector pose (4x4), at its current joints or at ``q`` (as the robot's get_tcp_pose)."""
+        return self._client.get_tcp_pose(site, q).result()
 
     def command_joint_pos(self, joint_pos: np.ndarray) -> None:
         """Command the follower robot to the given state.
