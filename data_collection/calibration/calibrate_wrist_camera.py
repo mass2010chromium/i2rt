@@ -15,7 +15,10 @@ from calibration_utils import (
     unflatten_pose6,
     detect_aruco_corner_pixels,
     read_intrinsics,
-    get_aruco_marker_grid
+    get_aruco_marker_grid,
+    tcp_kdl,
+    tcp_pose,
+    WRIST_FRAME,
 )
 
 parser = argparse.ArgumentParser(description="Calibrate the extrinsics of a "
@@ -24,9 +27,13 @@ parser.add_argument("path", type=str, help="directory containing the "
     + "calibration images")
 parser.add_argument("--skip", action="store_true", help="skip image "
     + "extraction, use cached data")
+parser.add_argument("--gripper", default="linear_4310", help="the gripper the robot was "
+    + "recorded with (robot_recorder.py's --gripper)")
 args = parser.parse_args()
 
-cache_name = "tmp_data.p"
+# The fit is relative to tcp_site (the flange), from the logged joints: not the log's ee.pos, which is
+# grasp_site as it was when recorded. (Caches from before hold grasp_site poses: a new name.)
+cache_name = "tmp_data_tcp.p"
 # termination criteria
 criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001)
 aruco_points = get_aruco_marker_grid(0.1)
@@ -40,14 +47,15 @@ if not args.skip:
     import sys
     sys.path.insert(0, "..")
     from synchronize_data import SyncData
-    data_loader = SyncData(args.path, action_mode='ee')
+    data_loader = SyncData(args.path, action_mode='joint')
     sync_data = data_loader.get_synchronized_data()
-    ee_poses = sync_data['state']
+    joint_states = sync_data['state']
+    kdl = tcp_kdl(args.gripper)
 
     first_episode_start = sync_data['event_times'][sync_data['first_episode']]
     start_index = np.searchsorted(sync_data['image_timestamps'], first_episode_start)
 
-    for i in range(start_index, len(ee_poses)):
+    for i in range(start_index, len(joint_states)):
         image_data = data_loader.get_images(i, key="cam2")
         img = image_data['rgb']
         if img is None:
@@ -58,8 +66,7 @@ if not args.skip:
         corners, ids = detect_aruco_corner_pixels(img, aruco.DICT_5X5_100)
         if corners is not None:
             imgpoints.append(np.array(corners[0][0]))
-            # Strip out gripper pose
-            calib_poses.append(np.linalg.inv(unflatten_pose7(ee_poses[i][:-1])))
+            calib_poses.append(np.linalg.inv(tcp_pose(kdl, joint_states[i])))
             img_indices.append(i)
     print(f"Found {len(imgpoints)} good images")
     with open(cache_name, "wb") as tmp_file:
@@ -109,7 +116,9 @@ init = np.array(
 #[0.37403610720046476, -0.3263250025036125, 1.4995023103328005, 0.030080598752324175, 0.04574646549099784, 0.0962738229093745, 0.16982012075056097, 0.0076736913751554725, 2.0702941327291216, 0.6449737474751749, -0.013085690598788592, 0.0025300678440738525]
 #[0.3492301187596345, -0.3230551403616714, 1.5206218875631334, 0.030937531347646624, 0.039489790708406636, 0.09265507591397365, 0.02837200681061306, 0.008031702872215187, 2.0907551871531576, 0.6525101482316862, -0.016336529749292082, 0.004551108638853668]
 #[0.3487867805466487, -0.3154826639032744, 1.535131664665961, 0.02950591378538974, 0.040706357248236236, 0.09222859236743727, 0.013341990845687794, 0.044425976847871224, 2.094123809121327, 0.6544649382486646, -0.01622030189182641, 0.008720210955375337]
-[0.34217761562855736, -0.33548644944079886, 1.53388909545589, 0.035625729334049595, 0.04214539291132961, 0.09299029159668006, 0.01071257873724803, 0.07991588394945418, 2.0730719829981767, 0.6522239619059218, -0.01808912699801051, 0.007039398893692926]
+#[0.34217761562855736, -0.33548644944079886, 1.53388909545589, 0.035625729334049595, 0.04214539291132961, 0.09299029159668006, 0.01071257873724803, 0.07991588394945418, 2.0730719829981767, 0.6522239619059218, -0.01808912699801051, 0.007039398893692926]
+# The last one above (relative to grasp_site at 0.1347 m) moved to tcp_site: the same camera.
+[0.34217761562855736, -0.33548644944079886, 1.53388909545589, 0.035360388025032996, 0.09862108668909736, -0.029298365302925844, 0.01071257873724803, 0.07991588394945418, 2.0730719829981767, 0.6522239619059218, -0.01808912699801051, 0.007039398893692926]
 )
 #init[0:6] = np.random.rand(6)
 #init[6:9] = np.random.rand(3)
@@ -126,6 +135,7 @@ print("camera pose estimate:")
 print(camera_transform)
 with open("wrist_calibration.json", "w") as outfile:
     json.dump({
+        'frame': WRIST_FRAME,
         'camera_offset': camera_transform.tolist(),
         'marker_pose': marker_transform.tolist()
     }, outfile, indent=2)

@@ -14,7 +14,10 @@ from calibration_utils import (
     unflatten_pose7,
     unflatten_pose6,
     detect_aruco_corner_pixels,
-    read_intrinsics
+    read_intrinsics,
+    read_wrist_offset,
+    tcp_kdl,
+    tcp_pose,
 )
 
 parser = argparse.ArgumentParser(description="Calibrate the extrinsics of a "
@@ -23,9 +26,13 @@ parser.add_argument("path", type=str, help="directory containing the "
     + "calibration images")
 parser.add_argument("--skip", action="store_true", help="skip image "
     + "extraction, use cached data")
+parser.add_argument("--gripper", default="linear_4310", help="the gripper the robot was "
+    + "recorded with (robot_recorder.py's --gripper)")
 args = parser.parse_args()
 
-cache_name = "tmp_data2.p"
+# The wrist camera is placed from tcp_site (the flange), from the logged joints: not the log's ee.pos,
+# which is grasp_site as it was when recorded. (Caches from before were built that way: a new name.)
+cache_name = "tmp_data2_tcp.p"
 # termination criteria
 criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001)
 
@@ -33,8 +40,7 @@ DEPTH_RESOLUTION = 1000
 wrist_matrix = read_intrinsics("wrist_intrinsics.json")
 static_matrix = read_intrinsics("static_intrinsics.json")
 wrist_unproject = np.linalg.inv(wrist_matrix)
-with open("wrist_calibration.json", "r") as calib_file:
-    wrist_to_ee = np.array(json.load(calib_file)['camera_offset'])
+wrist_to_tcp = read_wrist_offset("wrist_calibration.json")
 
 # Arrays to store object points and image points from all the images.
 if not args.skip:
@@ -45,15 +51,16 @@ if not args.skip:
     import sys
     sys.path.insert(0, "..")
     from synchronize_data import SyncData
-    data_loader = SyncData(args.path, action_mode='ee')
+    data_loader = SyncData(args.path, action_mode='joint')
     sync_data = data_loader.get_synchronized_data()
-    ee_poses = sync_data['state']
+    joint_states = sync_data['state']
+    kdl = tcp_kdl(args.gripper)
 
     print(sync_data['first_episode'])
     first_episode_start = sync_data['event_times'][sync_data['first_episode']]
     start_index = np.searchsorted(sync_data['image_timestamps'], first_episode_start)
 
-    for i in range(start_index, len(ee_poses)):
+    for i in range(start_index, len(joint_states)):
         static_image_data = data_loader.get_images(i, key="cam1")
         wrist_image_data = data_loader.get_images(i, key="cam2")
         static_img = static_image_data['rgb']
@@ -67,8 +74,7 @@ if not args.skip:
         wrist_corners, _ = detect_aruco_corner_pixels(wrist_img, aruco.DICT_5X5_100)
         static_corners, _ = detect_aruco_corner_pixels(static_img, aruco.DICT_5X5_100)
         if wrist_corners is not None and static_corners is not None:
-            # Strip out gripper pos
-            ee_pose = unflatten_pose7(ee_poses[i][:-1])
+            tcp = tcp_pose(kdl, joint_states[i])
             world_point_set = []
             ok = True
             depth_vals = []
@@ -78,7 +84,7 @@ if not args.skip:
                     ok = False
                     break
                 point_3d_local = [*(wrist_unproject @ [*(corner * depth_value), depth_value]), 1]
-                world_point = ee_pose @ (wrist_to_ee @ point_3d_local)
+                world_point = tcp @ (wrist_to_tcp @ point_3d_local)
                 world_point_set.append(world_point)
                 depth_vals.append(depth_value)
             if not ok:

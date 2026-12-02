@@ -12,6 +12,7 @@ from calibration_utils import (
     unflatten_pose6,
     detect_aruco_corner_pixels,
     read_intrinsics,
+    read_wrist_offset,
     get_aruco_marker_grid
 )
 
@@ -21,7 +22,8 @@ parser.add_argument("path", type=str, help="directory containing the "
     + "calibration images")
 args = parser.parse_args()
 
-cache_name = "tmp_data.p"
+# calibrate_wrist_camera.py's cache: poses of tcp_site, which wrist_calibration.json is relative to.
+cache_name = "tmp_data_tcp.p"
 # termination criteria
 criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001)
 aruco_points = get_aruco_marker_grid(0.1)
@@ -38,16 +40,13 @@ camera_matrix = read_intrinsics("wrist_intrinsics.json")
 
 import matplotlib.pyplot as plt
 import mediapy
-x = \
-[0.3492301187596345, -0.3230551403616714, 1.5206218875631334, 0.030937531347646624, 0.039489790708406636, 0.09265507591397365, 0.02837200681061306, 0.008031702872215187, 2.0907551871531576, 0.6525101482316862, -0.016336529749292082, 0.004551108638853668]
-def show_calibration(x):
+def show_calibration(camera_offset, marker_pose):
+    """The fit's marker corners (red: detected, blue: projected) over each wrist image, as out.mp4."""
 
     video_frames = []
     err = 0
-    cam_pose6 = x[:6]
-    marker_pose6 = x[6:]
-    camera_transform_inv = unflatten_pose6(cam_pose6)
-    marker_transform = unflatten_pose6(marker_pose6)
+    camera_transform_inv = np.linalg.inv(camera_offset)
+    marker_transform = np.asarray(marker_pose, dtype=float)
     corner_world = marker_transform @ aruco_points
     for pose_inv, corners, i in zip(calib_poses, imgpoints, img_indices):
         full_inverse = camera_transform_inv @ pose_inv
@@ -74,4 +73,6 @@ def show_calibration(x):
     mediapy.write_video("out.mp4", video_frames)
     return err / len(calib_poses)
 
-show_calibration(x)
+with open("wrist_calibration.json", "r") as calib_file:
+    marker_pose = json.load(calib_file)["marker_pose"]
+show_calibration(read_wrist_offset("wrist_calibration.json"), marker_pose)
