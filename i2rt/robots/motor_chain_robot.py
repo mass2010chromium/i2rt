@@ -368,10 +368,10 @@ class MotorChainRobot(Robot):
                 # the arm to gravity compensation alone, and it sags or drops whatever it holds.)
                 if self._qp_hold is None:
                     self._qp_hold = q.copy()
-                    print("motion::WARNING: Could not solve QP; holding the arm's joints until it can")
+                    logging.warning("motion: could not solve the pose QP; holding the arm's joints until it can")
             elif self._qp_hold is not None:
                 self._qp_hold = None
-                print("motion: the QP solves again; tracking the pose target")
+                logging.info("motion: the pose QP solves again; tracking the pose target")
             gripper_fake_cmd = np.zeros(7)
             gripper_fake_cmd[6] = _commands.gripper
             joint_commands = JointCommands.init_all_zero(len(self.motor_chain))
