@@ -142,7 +142,8 @@ def get_yam_robot(
     limit_gripper_force: float = 50.0,
     start_thread: bool = True,
     start_server: bool | None = None,
-    logfile: str | None = None
+    logfile: str | None = None,
+    sim_options: Optional[dict[str, Any]] = None,
 ) -> "Robot":
     """Create a YAM-family robot (real or sim).
 
@@ -156,6 +157,7 @@ def get_yam_robot(
         gravity_comp_factor: Per-joint array (6 elements, arm joints only) multiplied against gravity torques.
             Overrides the arm-type default when provided.
         sim: If True, return a SimRobot instead of connecting to real hardware.
+        sim_options: In sim mode, more SimRobot arguments (``max_joint_speed``, ``gripper_speed``).
     """
     if start_server is None:
         start_server = start_thread
@@ -220,6 +222,7 @@ def get_yam_robot(
             joint_limits=joint_limits,
             gripper_index=n_arm_joints if with_gripper else None,
             gripper_limits=sim_gripper_limits,
+            **(sim_options or {}),
         )
 
     # --- Real hardware path ---------------------------------------------------

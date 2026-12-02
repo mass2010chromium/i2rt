@@ -209,6 +209,8 @@ class MotorChainRobot(Robot):
             time.sleep(0.05)
             self._joint_state = self._motor_state_to_joint_state(self.motor_chain.read_states())
         self._commands = JointCommands.init_all_zero(len(motor_chain))
+        self._qp_hold: Optional[np.ndarray] = None
+        """Under pose control, the arm joints held while the QP has no solution (see ``update``)."""
         # For SWE-454, check if the current qpos is in the joint limits
         self._check_current_qpos_in_joint_limits()
 
@@ -361,21 +363,28 @@ class MotorChainRobot(Robot):
             # NOTE: this is specialized to the YAM arm
             dq = self._pose_qp.step(self.kdl, q, _commands.target_pose, _commands.site)
             if dq is None:
-                print("motion::WARNING: Could not solve QP")
-                joint_commands = JointCommands.init_all_zero(len(self.motor_chain))
+                # No solution this tick: hold the arm joints where they were when the QP first failed, with
+                # the usual gains, until a tick solves again. (Not all-zero commands: zero gains would leave
+                # the arm to gravity compensation alone, and it sags or drops whatever it holds.)
+                if self._qp_hold is None:
+                    self._qp_hold = q.copy()
+                    print("motion::WARNING: Could not solve QP; holding the arm's joints until it can")
+            elif self._qp_hold is not None:
+                self._qp_hold = None
+                print("motion: the QP solves again; tracking the pose target")
+            gripper_fake_cmd = np.zeros(7)
+            gripper_fake_cmd[6] = _commands.gripper
+            joint_commands = JointCommands.init_all_zero(len(self.motor_chain))
+            joint_commands.pos = self.remapper.to_robot_joint_pos_space(gripper_fake_cmd)
+            if dq is None:
+                joint_commands.pos[:6] = self._qp_hold
             else:
-                gripper_fake_cmd = np.zeros(7)
-                gripper_fake_cmd[6] = _commands.gripper
-                joint_commands = JointCommands.init_all_zero(len(self.motor_chain))
-                joint_commands.pos = self.remapper.to_robot_joint_pos_space(gripper_fake_cmd)
                 joint_commands.pos[:6] = q + dq
                 joint_commands.vel[:6] = dq * 0.004
-                joint_commands.kp = self._kp
-                joint_commands.kd = self._kd
-                #print('\n'.join('\t' + str(x.tolist()) for x in jac))
-                #print(_commands.target_pose)
-                #joint_commands = JointCommands.init_all_zero(len(self.motor_chain))
+            joint_commands.kp = self._kp
+            joint_commands.kd = self._kd
         else:
+            self._qp_hold = None
             joint_commands = _commands
 
         g = self._compute_gravity_compensation(joint_state)

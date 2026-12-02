@@ -144,3 +144,87 @@ def test_has_arm() -> None:
     assert pose_qp.has_arm(6, None)         # an arm without a gripper
     assert not pose_qp.has_arm(1, 0)        # a gripper on its own
     assert not pose_qp.has_arm(0, None)
+
+
+def test_sim_robot_limits_joint_speed_and_gripper_rate() -> None:
+    robot = get_yam_robot(sim=True, sim_options={"max_joint_speed": 0.5, "gripper_speed": 2.0})
+    try:
+        robot.command_joint_pos(HOME)                 # joint commands are applied as given
+        target = robot._kdl.fk(HOME[:6])
+        target[:3, 3] += [0.0, 0.0, -0.10]
+        dq = robot.tcp_step(target, 0.0)
+        assert np.abs(dq).max() == pytest.approx(0.5 * 0.004)
+        assert np.allclose(robot.get_joint_pos()[:6], HOME[:6] + dq)
+        assert robot.get_joint_pos()[6] == pytest.approx(1.0 - 2.0 * 0.004)
+        for _ in range(200):
+            robot.tcp_step(target, 0.0)
+        assert robot.get_joint_pos()[6] == 0.0
+    finally:
+        robot.close()
+
+
+def test_sim_robot_move_joints() -> None:
+    robot = get_yam_robot(sim=True, sim_options={"max_joint_speed": 0.1, "gripper_speed": 0.1})
+    try:
+        robot.command_joint_pos(HOME)
+        other = HOME.copy()
+        other[:6] += [0.3, -0.2, 0.1, 0.2, -0.1, 0.4]
+        other[6] = 0.2
+        t0 = time.monotonic()
+        robot.move_joints(other, 0.2)                 # joint moves are not limited
+        assert 0.2 <= time.monotonic() - t0 < 1.0
+        assert np.allclose(robot.get_joint_pos(), other)
+    finally:
+        robot.close()
+
+
+class _FakeMotorChain:
+    """Seven motors without a CAN bus: they report ``pos`` and record what they are sent."""
+
+    def __init__(self, pos: np.ndarray) -> None:
+        self.pos = np.array(pos, dtype=float)
+        self.running = True
+        self.start_thread_flag = True               # update() then never starts a motor thread
+        self.sent: list[dict] = []
+
+    def __len__(self) -> int:
+        return len(self.pos)
+
+    def read_states(self) -> list:
+        from i2rt.motor_drivers.utils import MotorInfo
+
+        return [MotorInfo(id=i, error_code=0, pos=float(p), timestamp=time.time()) for i, p in enumerate(self.pos)]
+
+    def set_commands(self, torques, pos, vel, kp, kd) -> list:
+        self.sent.append({"pos": np.array(pos, dtype=float), "kp": np.array(kp, dtype=float), "kd": np.array(kd, dtype=float)})
+        return self.read_states()
+
+
+def test_a_pose_target_the_qp_cannot_solve_holds_the_arm(monkeypatch: pytest.MonkeyPatch) -> None:
+    from i2rt.robots.utils import combine_arm_and_gripper_xml
+
+    sim = get_yam_robot(sim=True)
+    limits = np.array(sim.get_robot_info()["joint_limits"])     # the arm's six, as get_yam_robot passes them
+    sim.close()
+    chain = _FakeMotorChain(HOME)
+    robot = MotorChainRobot(chain, xml_path=combine_arm_and_gripper_xml(ArmType.YAM, GripperType.LINEAR_4310),
+                            joint_limits=limits, gripper_index=6, gripper_limits=np.array([0.0, 1.0]), kp=[80.0, 80, 80, 40, 10, 10, 20],
+                            kd=[5.0, 5, 5, 1.5, 1.5, 1.5, 0.5], start_server=False)
+    target = robot.get_tcp_pose("grasp_site", q=HOME[:6])
+    target[:3, 3] += [0.0, 0.0, 0.01]
+    robot.command_tcp_pose(target, 1.0)
+    robot.update()
+    assert np.all(chain.sent[-1]["kp"][:6] > 0) and not np.allclose(chain.sent[-1]["pos"][:6], HOME[:6])
+
+    solve = robot._pose_qp.step
+    monkeypatch.setattr(robot._pose_qp, "step", lambda *a, **k: None)
+    held = chain.pos[:6].copy()
+    for _ in range(3):
+        robot.update()
+        assert np.allclose(chain.sent[-1]["pos"][:6], held)         # held where it was, with the gains on
+        assert np.array_equal(chain.sent[-1]["kp"], robot._kp) and np.array_equal(chain.sent[-1]["kd"], robot._kd)
+        chain.pos[:6] += 0.01                                        # the arm sags: the hold stays put
+    monkeypatch.setattr(robot._pose_qp, "step", solve)
+    robot.update()                                                   # it solves again: tracking resumes
+    assert robot._qp_hold is None
+    assert not np.allclose(chain.sent[-1]["pos"][:6], held)

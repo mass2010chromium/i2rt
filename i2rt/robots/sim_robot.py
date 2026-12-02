@@ -54,8 +54,21 @@ class SimRobot(Robot):
         gripper_index: Optional[int] = None,
         gripper_limits: Optional[np.ndarray] = None,
         initial_qpos: Optional[np.ndarray] = None,
+        max_joint_speed: Optional[float] = None,
+        gripper_speed: Optional[float] = None,
     ) -> None:
+        """
+        Args:
+            max_joint_speed: under pose control (``command_tcp_pose``), the arm joints' speed limit (rad/s),
+                a stand-in for the motors. None: each tick takes the QP's whole step.
+            gripper_speed: under pose control, how fast the gripper moves toward its target (normalized
+                units per second; 1 = full travel). None: it reaches the target in one tick.
+
+        Joint commands (``command_joint_pos``, ``move_joints``) are applied as given, without these.
+        """
         self.xml_path = xml_path
+        self.max_joint_speed = max_joint_speed
+        self.gripper_speed = gripper_speed
         self._n_dofs = n_dofs
         self._joint_limits = joint_limits
         self._gripper_index = gripper_index
@@ -242,21 +255,47 @@ class SimRobot(Robot):
     def tcp_step(self, target_pose: np.ndarray, gripper: float, site: str = "grasp_site") -> Optional[np.ndarray]:
         """One control tick toward a pose target (what the loop runs; public for stepping in tests).
         Returns the arm's dq, or None if the QP had no solution (the arm then holds; the real arm goes
-        limp under gravity compensation instead)."""
+        limp under gravity compensation instead). The limits given to the constructor apply."""
         with self._lock:
             q = self._qpos.copy()
-        dq = self._pose_qp.step(self._kdl, q[:6], target_pose, site)
+        dq = self._arm_step(q, np.asarray(target_pose, dtype=float), site)
         new = q.copy()
         if dq is not None:
             new[:6] = q[:6] + dq
         if self._gripper_index is not None:
-            new[self._gripper_index] = gripper
+            new[self._gripper_index] = self._gripper_toward(q[self._gripper_index], float(gripper))
         self._set_joint_pos(new)
         with self._lock:
             self._qvel = np.zeros(self._n_dofs)
             if dq is not None:
                 self._qvel[:6] = dq / _CONTROL_DT
         return dq
+
+    def _arm_step(self, q: np.ndarray, target_pose: np.ndarray, site: str) -> Optional[np.ndarray]:
+        """The arm joints' change this tick, or None if the QP had no solution."""
+        dq = self._pose_qp.step(self._kdl, q[:6], target_pose, site)
+        if dq is not None and self.max_joint_speed is not None:
+            step = self.max_joint_speed * _CONTROL_DT
+            dq = np.clip(dq, -step, step)
+        return dq
+
+    def _gripper_toward(self, opening: float, target: float) -> float:
+        if self.gripper_speed is None:
+            return target
+        step = self.gripper_speed * _CONTROL_DT
+        return opening + float(np.clip(target - opening, -step, step))
+
+    def move_joints(self, target_joint_positions: np.ndarray, time_interval_s: float = 2.0) -> None:
+        """Move to these joint positions in a straight line in joint space, blocking: as
+        MotorChainRobot.move_joints (50 joint commands over ``time_interval_s``)."""
+        current = self.get_joint_pos()
+        target = np.asarray(target_joint_positions, dtype=float)
+        assert len(current) == len(target)
+        steps = 50
+        for i in range(steps + 1):
+            alpha = i / steps
+            self.command_joint_pos((1 - alpha) * current + alpha * target)
+            time.sleep(time_interval_s / steps)
 
     def command_target_vel(self, joint_vel: np.ndarray) -> None:
         with self._lock:
