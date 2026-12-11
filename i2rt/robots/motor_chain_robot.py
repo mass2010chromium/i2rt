@@ -436,6 +436,11 @@ class MotorChainRobot(Robot):
                 "time": time.time_ns(),
                 "joint.pos": joint_state.pos.tolist(),
                 "joint.target": joint_target,
+                # Measured effort (Nm), the motors' current-based estimate, sampled with joint.pos
+                "joint.eff": joint_state.eff.tolist(),
+                # Feedforward torque sent this tick (gravity compensation + command torques, clipped);
+                # the motors' onboard PD adds kp/kd terms on top of it
+                "joint.torque_ff": motor_torques.tolist(),
                 # Add one entry, for the gripper
                 "ee.pos": flatten_pose(self.get_tcp_pose(q=q)).tolist() + [float(joint_state.pos[-1])]
             }

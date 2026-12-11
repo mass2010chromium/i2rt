@@ -228,3 +228,36 @@ def test_a_pose_target_the_qp_cannot_solve_holds_the_arm(monkeypatch: pytest.Mon
     robot.update()                                                   # it solves again: tracking resumes
     assert robot._qp_hold is None
     assert not np.allclose(chain.sent[-1]["pos"][:6], held)
+
+
+def test_the_tick_log_records_efforts_and_feedforward_torques(tmp_path) -> None:
+    import json
+
+    from i2rt.motor_drivers.utils import MotorInfo
+    from i2rt.robots.utils import combine_arm_and_gripper_xml
+
+    sim = get_yam_robot(sim=True)
+    limits = np.array(sim.get_robot_info()["joint_limits"])
+    sim.close()
+    eff = np.array([0.5, -1.0, 2.0, 0.25, -0.1, 0.05, 0.3])
+
+    class _Chain(_FakeMotorChain):
+        def read_states(self) -> list:
+            return [MotorInfo(id=i, error_code=0, pos=float(p), eff=float(e), timestamp=time.time())
+                    for i, (p, e) in enumerate(zip(self.pos, eff))]
+
+        def set_commands(self, torques, pos, vel, kp, kd) -> list:
+            self.torques = np.array(torques, dtype=float)
+            return super().set_commands(torques, pos, vel, kp, kd)
+
+    chain = _Chain(HOME)
+    log = tmp_path / "tick.jsonl"
+    robot = MotorChainRobot(chain, xml_path=combine_arm_and_gripper_xml(ArmType.YAM, GripperType.LINEAR_4310),
+                            joint_limits=limits, gripper_index=6, gripper_limits=np.array([0.0, 1.0]), kp=[80.0, 80, 80, 40, 10, 10, 20],
+                            kd=[5.0, 5, 5, 1.5, 1.5, 1.5, 0.5], start_server=False, logfile=str(log))
+    robot.update()
+    robot.logfile.flush()
+    record = json.loads(log.read_text().splitlines()[-1])
+    assert np.allclose(record["joint.eff"], eff)
+    assert np.allclose(record["joint.torque_ff"], chain.torques)
+    assert np.any(np.abs(record["joint.torque_ff"]) > 0)          # gravity compensation at HOME
